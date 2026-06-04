@@ -488,14 +488,17 @@ The exact text is `src/mcp/server-instructions.ts` — the single source of trut
 │ explore  ·  one call → verbatim source + call flow + blast radius │
 │                                 │                                 │
 │                                 ▼                                 │
-│                       SQLite knowledge graph                      │
+│              SQLite knowledge graph (default)                     │
 │          symbols · edges · files · FTS5 full-text search          │
+│                           — or —                                  │
+│           NeuG graph database (optional, Cypher-native)           │
+│       property graph · CSR-optimized · declarative queries        │
 └───────────────────────────────────────────────────────────────────┘
 ```
 
 1. **Extraction** — a native **Rust kernel** parses source with [tree-sitter](https://tree-sitter.github.io/) grammars compiled into it, extracting nodes (functions, classes, methods) and edges (calls, imports, extends, implements) for 20 languages; remaining languages and per-file fallbacks use the same extraction logic on the portable engine, producing identical graphs.
 
-2. **Storage** — Everything goes into a local SQLite database (`.codegraph/codegraph.db`) with FTS5 full-text search.
+2. **Storage** — Everything goes into a local SQLite database (`.codegraph/codegraph.db`) with FTS5 full-text search (default). Optionally, use the [NeuG graph database backend](#graph-database-backend) (`codegraph init --backend neug`) for native Cypher queries and CSR-optimized graph traversal.
 
 3. **Resolution** — After extraction, references are resolved: function calls → definitions, imports → source files, class inheritance, and framework-specific patterns.
 
@@ -528,6 +531,7 @@ codegraph telemetry [on|off]      # Show or change anonymous usage telemetry
 codegraph upgrade [version]       # Update to the latest release (--check, --force)
 codegraph version                 # Print the installed version (also -v, --version)
 codegraph help [command]          # Show help, optionally for one command
+codegraph cypher <query>          # Execute a Cypher query (NeuG backend only, --json)
 ```
 
 ### `codegraph affected`
@@ -616,6 +620,47 @@ that drive the graph directly: `DatabaseConnection`, `QueryBuilder`,
   MCP server are unaffected — they run on the self-contained bundled runtime.
 - TypeScript types ship with the package. As with any Node-targeting library,
   keep `@types/node` available and `skipLibCheck: true` (the common default).
+
+---
+
+## Graph Database Backend
+
+By default CodeGraph stores the knowledge graph in SQLite — zero-config, portable, and battle-tested. For projects that benefit from native graph traversal and a declarative query language, CodeGraph also supports **NeuG** as an optional backend.
+
+### Why NeuG?
+
+| | SQLite (default) | NeuG (optional) |
+|---|---|---|
+| **Multi-hop traversal** | N rounds of SQL queries + application-level BFS | CSR-optimized adjacency — native multi-hop in one query |
+| **Graph queries** | Fixed tool set (callers, callees, impact) | Full Cypher: arbitrary pattern matching, path finding |
+| **Architecture** | Relational tables + B-tree indexes | Property graph with compressed sparse row storage |
+| **Extensibility** | SQL only | Native C++ extension framework (graph algorithms coming) |
+
+NeuG is built on [GraphScope Flex](https://github.com/alibaba/GraphScope), which set the world record on the [LDBC SNB Interactive benchmark](https://ldbcouncil.org/benchmarks/snb/interactive/2025-04-21-graphscope-flex-sf300/) — the industry's gold standard for graph database performance — achieving 80,000+ QPS using purely declarative Cypher queries. It is lightweight, embeddable, and supports incremental updates.
+
+### Quick start
+
+```bash
+# Initialize with NeuG backend
+codegraph init --backend neug
+
+# All existing commands work unchanged
+codegraph callers myFunction
+codegraph callees myFunction
+codegraph impact myFunction
+
+# NeuG-only: run arbitrary Cypher queries
+codegraph cypher "MATCH (a:CodeNode {name: 'handleRequest'})-[e:CodeEdge*1..3]->(b:CodeNode) RETURN a.name, b.name"
+codegraph cypher "MATCH (n:CodeNode)-[e:CodeEdge]->() RETURN n.kind, count(e) ORDER BY count(e) DESC" --json
+```
+
+### Platform support
+
+NeuG ships native binaries for **macOS ARM64**, **Linux x86_64**, and **Linux ARM64**. The `neug` npm package must be installed separately (`npm install neug`).
+
+### Upcoming: graph algorithms
+
+NeuG's native C++ extension framework enables graph algorithms to be added without modifying CodeGraph itself. Planned algorithms include Connected Components, PageRank, ShortestPath, Louvain community detection etc. — enabling advanced code analysis like module clustering and influence ranking.
 
 ---
 

@@ -360,7 +360,6 @@ export class CodeGraph {
   }
 
   /**
-<<<<<<< HEAD
    * Rebuild the project's database from scratch and return a fresh, empty
    * instance — the "same result as a fresh init" semantics that `codegraph
    * index` documents.
