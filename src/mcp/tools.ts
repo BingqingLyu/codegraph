@@ -1225,6 +1225,21 @@ export const tools: ToolDefinition[] = [
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
+  {
+    name: 'codegraph_cypher',
+    description: 'Execute a raw Cypher query against the knowledge graph (NeuG backend only). Returns tabular results.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Cypher query to execute (e.g. "MATCH (n:CodeNode)-[e:CodeEdge*1..3]->(m:CodeNode) RETURN n.name, m.name")',
+        },
+        projectPath: projectPathProperty,
+      },
+      required: ['query'],
+    },
+  },
 ];
 
 /**
@@ -2098,6 +2113,7 @@ export class ToolHandler {
       case 'codegraph_explore': return await this.handleExplore(args);
       case 'codegraph_node': return await this.handleNode(args);
       case 'codegraph_files': return await this.handleFiles(args);
+      case 'codegraph_cypher': return await this.handleCypher(args);
       default: return this.errorResult(`Unknown tool: ${toolName}`);
     }
   }
@@ -6426,6 +6442,29 @@ export class ToolHandler {
     }
 
     return this.textResult(this.truncateOutput(output));
+  }
+
+  /**
+   * Handle codegraph_cypher — execute a raw Cypher query (NeuG backend only)
+   */
+  private async handleCypher(args: Record<string, unknown>): Promise<ToolResult> {
+    const query = this.validateString(args.query, 'query');
+    if (typeof query !== 'string') return query;
+
+    const cg = this.getCodeGraph(args.projectPath as string | undefined);
+    if (cg.getBackendType() !== 'neug') {
+      return this.errorResult('codegraph_cypher is only available with the NeuG backend. Initialize with: codegraph init --backend neug');
+    }
+
+    const rows = cg.executeCypher(query);
+    if (rows.length === 0) {
+      return this.textResult('No results.');
+    }
+
+    const text = rows.map(row =>
+      row.map(v => typeof v === 'object' ? JSON.stringify(v) : String(v)).join('\t')
+    ).join('\n');
+    return this.textResult(text);
   }
 
   /**
