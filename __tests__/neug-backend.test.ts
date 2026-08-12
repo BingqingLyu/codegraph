@@ -938,6 +938,142 @@ async function main() {
     });
   });
 
+  // ── Name-segment vocabulary (P2) ────────────────────────────
+
+  describe('Name-segment vocabulary', () => {
+    _beforeEachFns = [() => { qb.clearNameSegmentVocab(); clearAll(); }];
+
+    it('fresh vocab is empty; insertNode populates it', () => {
+      expect(qb.isNameSegmentVocabEmpty()).toBe(true);
+      qb.insertNode(mkNode({ id: 'cls::osm', name: 'OrderStateMachine', kind: 'class' }));
+      expect(qb.isNameSegmentVocabEmpty()).toBe(false);
+      expect(qb.getNamesForSegment('state', 10)).toContain('OrderStateMachine');
+      expect(qb.getNamesForSegment('machine', 10)).toContain('OrderStateMachine');
+      expect(qb.getNamesForSegment('order', 10)).toContain('OrderStateMachine');
+    });
+
+    it('file and import kinds are excluded from the vocab', () => {
+      qb.insertNode(mkNode({ id: 'file::sf', name: 'StateFile', kind: 'file' }));
+      qb.insertNode(mkNode({ id: 'imp::si', name: 'StateImport', kind: 'import' }));
+      expect(qb.isNameSegmentVocabEmpty()).toBe(true);
+    });
+
+    it('duplicate names dedup to one row per (segment, name)', () => {
+      qb.insertNode(mkNode({ id: 'fn::cs1', name: 'CheckoutService' }));
+      qb.insertNode(mkNode({ id: 'fn::cs2', name: 'CheckoutService' }));
+      const counts = qb.getSegmentNameCounts(['service', 'checkout']);
+      expect(counts.get('service')).toBe(1);
+      expect(counts.get('checkout')).toBe(1);
+      const names = qb.getNamesForSegment('service', 10);
+      expect(names.filter((n: string) => n === 'CheckoutService').length).toBe(1);
+    });
+
+    it('clearNameSegmentVocab empties the table and resets session dedupe', () => {
+      qb.insertNode(mkNode({ id: 'fn::osm', name: 'OrderStateMachine' }));
+      qb.clearNameSegmentVocab();
+      expect(qb.isNameSegmentVocabEmpty()).toBe(true);
+      // same name again — the session-dedupe set was reset, so it re-MERGEs
+      qb.insertNode(mkNode({ id: 'fn::osm2', name: 'OrderStateMachine' }));
+      expect(qb.getNamesForSegment('state', 10)).toContain('OrderStateMachine');
+    });
+
+    it('insertNameSegmentsBatch heals an empty vocab (sync path)', () => {
+      qb.insertNameSegmentsBatch(['OrderStateMachine', 'CheckoutService']);
+      const hits = qb.getSegmentCoOccurrence(
+        [{ segment: 'state', word: 'state' }, { segment: 'machine', word: 'machine' }],
+        2, 24
+      );
+      expect(hits.length).toBe(1);
+      expect(hits[0].name).toBe('OrderStateMachine');
+      expect(hits[0].matches).toBe(2);
+    });
+
+    it('co-occurrence folds plural variants into one word', () => {
+      qb.insertNameSegmentsBatch(['CheckoutService']);
+      // "services" and "service" are variants of ONE word — minWords=2 must exclude
+      const folded = qb.getSegmentCoOccurrence(
+        [{ segment: 'service', word: 'service' }, { segment: 'services', word: 'service' }],
+        2, 24
+      );
+      expect(folded.length).toBe(0);
+      // adding a genuine second word lifts it past the gate
+      const genuine = qb.getSegmentCoOccurrence(
+        [
+          { segment: 'service', word: 'service' },
+          { segment: 'services', word: 'service' },
+          { segment: 'checkout', word: 'checkout' },
+        ],
+        2, 24
+      );
+      expect(genuine.length).toBe(1);
+      expect(genuine[0].name).toBe('CheckoutService');
+      expect(genuine[0].matches).toBe(2);
+    });
+
+    it('co-occurrence orders by matches DESC then name length ASC', () => {
+      qb.insertNameSegmentsBatch(['AlphaBeta', 'AlphaBetaZeta', 'AlphaBetaGamma']);
+      const hits = qb.getSegmentCoOccurrence(
+        [
+          { segment: 'alpha', word: 'alpha' },
+          { segment: 'beta', word: 'beta' },
+          { segment: 'gamma', word: 'gamma' },
+        ],
+        2, 24
+      );
+      expect(hits.length).toBe(3);
+      expect(hits[0].name).toBe('AlphaBetaGamma'); // 3 matched words
+      expect(hits[0].matches).toBe(3);
+      expect(hits[1].name).toBe('AlphaBeta');      // 2 words, shorter
+      expect(hits[2].name).toBe('AlphaBetaZeta');  // 2 words, longer
+    });
+
+    it('getSegmentNameCounts counts distinct names per segment', () => {
+      qb.insertNameSegmentsBatch(['ServiceOne', 'ServiceTwo', 'PaymentFlow']);
+      const counts = qb.getSegmentNameCounts(['service', 'payment', 'nosuch']);
+      expect(counts.get('service')).toBe(2);
+      expect(counts.get('payment')).toBe(1);
+      expect(counts.has('nosuch')).toBe(false);
+    });
+
+    it('getNamesForSegment orders by name length ASC and honors limit', () => {
+      qb.insertNameSegmentsBatch(['OrderStateMachine', 'State', 'StateStore']);
+      const names = qb.getNamesForSegment('state', 2);
+      expect(names.length).toBe(2);
+      expect(names[0]).toBe('State');
+      expect(names[1]).toBe('StateStore');
+    });
+
+    it('updateNode rename reaches the vocab (#1141 parity)', () => {
+      qb.insertNode(mkNode({ id: 'fn::ren', name: 'OldName' }));
+      qb.updateNode(mkNode({ id: 'fn::ren', name: 'RenamedSymbol' }));
+      expect(qb.getNamesForSegment('renamed', 10)).toContain('RenamedSymbol');
+    });
+
+    it('empty-input guards', () => {
+      expect(qb.getSegmentCoOccurrence([], 2, 24).length).toBe(0);
+      expect(qb.getSegmentNameCounts([]).size).toBe(0);
+      expect(qb.getNamesForSegment('nosuchsegment', 10).length).toBe(0);
+    });
+
+    it('tier-A end-to-end: prose words → plural variants → co-occurrence hit', () => {
+      const { segmentLookupVariants } = require('../src/search/identifier-segments');
+      qb.insertNode(mkNode({ id: 'cls::osm', name: 'OrderStateMachine', kind: 'class' }));
+      // prompt words "state machines" — "machines" must fold onto segment "machine"
+      const words = ['state', 'machines'];
+      const variantToWord = new Map<string, string>();
+      for (const w of words) {
+        for (const v of segmentLookupVariants(w)) {
+          if (!variantToWord.has(v)) variantToWord.set(v, w);
+        }
+      }
+      const pairs = [...variantToWord.entries()].map(([segment, word]) => ({ segment, word }));
+      const hits = qb.getSegmentCoOccurrence(pairs, 2, 24);
+      expect(hits.length).toBe(1);
+      expect(hits[0].name).toBe('OrderStateMachine');
+      expect(hits[0].matches).toBe(2);
+    });
+  });
+
   // ── Summary ──────────────────────────────────────────────
 
   console.log(`\n  ${_passed} passed, ${_failed} failed`);

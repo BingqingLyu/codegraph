@@ -343,6 +343,12 @@ export class CodeGraph {
       const db = await NeuGDatabaseConnection.open(neugDbPath);
       const { NeuGQueryBuilder } = await import('./db/neug-backend');
       const queries = new NeuGQueryBuilder(db.getConnection());
+      // Additive schema heal on open: every statement is CREATE ... IF NOT
+      // EXISTS (idempotent on current databases), so a database created
+      // before a NEW TABLE existed — e.g. NameSegmentVocab — gains it here
+      // without the delete-and-rebuild that column-level changes require.
+      // Mirrors SQLite's migrate-on-open.
+      queries.initSchema();
       instance = new CodeGraph(db, queries as unknown as QueryBuilder, resolvedRoot, 'neug');
     } else {
       const dbPath = getDatabasePath(resolvedRoot);

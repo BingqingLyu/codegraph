@@ -23,6 +23,7 @@ import {
 } from '../types';
 import { safeJsonParse } from '../utils';
 import { referenceNameTail } from './queries';
+import { splitIdentifierSegments } from '../search/identifier-segments';
 import { kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
 import { parseQuery, boundedEditDistance } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
@@ -126,6 +127,23 @@ const SCHEMA_DDL = [
   `CREATE NODE TABLE IF NOT EXISTS ProjectMeta (
     key STRING, value STRING, updated_at INT64,
     PRIMARY KEY(key)
+  )`,
+  // Name-segment vocabulary (SQLite: name_segment_vocab, schema v7) — the
+  // prose-word → symbol-name lookup behind the prompt hook's graph-derived
+  // gate. SQLite's (segment, name) composite primary key has no Cypher
+  // equivalent (single-property PKs only), so pair_id synthesizes it:
+  // segment + '\x1f' + name. The separator is \x1f, NOT \x00: the N-API
+  // binding truncates bound strings at NUL (probe-verified — distinct names
+  // under one segment collapsed into a single row), and \x1f cannot collide
+  // because segments are pure lowercase letter/digit runs (no punctuation).
+  // MERGE on the PK reproduces INSERT OR IGNORE. name_len is materialized
+  // because this dialect's length() only accepts RECURSIVE_REL — the
+  // getNamesForSegment parity ORDER BY length(name) needs it stored.
+  // Dedup is idempotent across sessions, so the write path can re-MERGE
+  // freely; a full index clears the table at its start exactly like SQLite.
+  `CREATE NODE TABLE IF NOT EXISTS NameSegmentVocab (
+    pair_id STRING, segment STRING, name STRING, name_len INT64,
+    PRIMARY KEY(pair_id)
   )`,
   `CREATE NODE TABLE IF NOT EXISTS SchemaVersion (
     version STRING, applied_at INT64, description STRING,
@@ -256,6 +274,14 @@ export class NeuGQueryBuilder {
   /** Normalized project-name tokens (#720) — parity with QueryBuilder. */
   private projectNameTokens: Set<string> = new Set();
   /**
+   * Session-dedupe for the segment vocabulary write path — the same bound
+   * set QueryBuilder.collectNameSegmentRows keeps, so a name indexed twice
+   * in one session (re-index, updateNode) costs one segmentation and one
+   * MERGE batch, not one per write.
+   */
+  private segmentedNames: Set<string> = new Set();
+  private static readonly MAX_SEGMENTED_NAMES = 65536;
+  /**
    * Synthetic edge-id registry for the rebind pass. SQLite edges have a
    * rowid primary key that getResolutionEdgesByTargetName returns and
    * deleteEdgesByIds consumes; NeuG rels have no such key, so edges loaded
@@ -350,6 +376,14 @@ export class NeuGQueryBuilder {
        ON MATCH SET ${setClause}`,
       'update', params
     );
+
+    // Segment vocabulary rides the same write path as the node it describes —
+    // parity with QueryBuilder.insertNode. insertNodes/updateNode both funnel
+    // through here, so this single hook covers every node write. Deletes
+    // intentionally leave orphan rows (re-verified against nodes before use);
+    // a full index clears the table at its start. file/import kinds are
+    // excluded — see the QueryBuilder.insertNode rationale.
+    if (this.isSegmentableKind(node.kind)) this.insertNameSegments(node.name);
   }
 
   insertNodes(nodes: Node[]): void {
@@ -1822,47 +1856,148 @@ export class NeuGQueryBuilder {
   }
 
   // ===========================================================================
-  // Name-segment vocabulary — advisory stubs
+  // Name-segment vocabulary (prompt-hook graph-derived gate)
   //
-  // The segment vocabulary is a SQLite table (name_segment_vocab) behind the
-  // prompt-hook search gate; upstream callers wrap every access in
-  // "vocab is advisory" try/catch. NeuG has no such table: the methods exist
-  // so the shared paths type-check and run, reporting a permanently
-  // "populated" vocabulary that contributes no matches — which suppresses
-  // sync's backfill loop (it could never populate anything here) while
-  // search degrades to the non-segmented tiers.
+  // Real storage on the NameSegmentVocab node table — see its SCHEMA_DDL
+  // comment for the pair_id/name_len design. Method semantics mirror
+  // QueryBuilder's name_segment_vocab section one for one; the dialect
+  // substitutions (composite PK → synthetic pair_id, length() → stored
+  // name_len, IN-parameters → literal lists) are all probe-verified.
   // ===========================================================================
 
-  clearNameSegmentVocab(): void {
-    // no-op — no vocab table on NeuG
+  /** Which node kinds contribute their name to the segment vocabulary —
+   *  the same single gate as QueryBuilder.isSegmentableKind. */
+  private isSegmentableKind(kind: string): boolean {
+    return kind !== 'file' && kind !== 'import';
   }
 
   /**
-   * Reports "not empty" so sync's vocab-heal loop (gated on emptiness) never
-   * runs a backfill that this backend cannot populate.
+   * Collect (segment, name) pairs for a name, honouring the same
+   * session-dedupe semantics as QueryBuilder.collectNameSegmentRows.
    */
+  private collectNameSegmentRows(name: string, out: Array<{ segment: string; name: string }>): void {
+    if (this.segmentedNames.has(name)) return;
+    if (this.segmentedNames.size >= NeuGQueryBuilder.MAX_SEGMENTED_NAMES) this.segmentedNames.clear();
+    this.segmentedNames.add(name);
+    for (const segment of splitIdentifierSegments(name)) out.push({ segment, name });
+  }
+
+  /** Write `name`'s segments into NameSegmentVocab (idempotent). */
+  private insertNameSegments(name: string): void {
+    const pairs: Array<{ segment: string; name: string }> = [];
+    this.collectNameSegmentRows(name, pairs);
+    this.insertNameSegmentPairs(pairs);
+  }
+
+  /**
+   * MERGE each (segment, name) pair — the PK conflict gives INSERT OR
+   * IGNORE semantics. UNWIND and multi-statement executes are both
+   * unsupported by this dialect (probe-verified), so pairs go one
+   * parameterized MERGE each (~0.14ms/stmt measured — a 20k-pair full
+   * index adds ~3s).
+   */
+  private insertNameSegmentPairs(pairs: Array<{ segment: string; name: string }>): void {
+    for (const { segment, name } of pairs) {
+      this.conn.execute(
+        `MERGE (v:NameSegmentVocab {pair_id: $pid})
+         ON CREATE SET v.segment = $segment, v.name = $name, v.name_len = $len`,
+        'update',
+        { pid: `${segment}\x1f${name}`, segment, name, len: name.length }
+      );
+    }
+  }
+
+  /** Wipe the segment vocabulary (a full index calls this at its start) —
+   *  parity with QueryBuilder.clearNameSegmentVocab, including the
+   *  session-dedupe reset. */
+  clearNameSegmentVocab(): void {
+    this.conn.execute('MATCH (v:NameSegmentVocab) DELETE v', 'update');
+    this.segmentedNames.clear();
+  }
+
+  /** True when the vocab has no rows — parity with
+   *  QueryBuilder.isNameSegmentVocabEmpty. A fresh database IS empty, so
+   *  sync's/heal's backfill loop now genuinely runs on NeuG. */
   isNameSegmentVocabEmpty(): boolean {
-    return false;
+    const result = this.conn.execute(
+      'MATCH (v:NameSegmentVocab) RETURN 1 LIMIT 1', 'read'
+    );
+    return result.length === 0;
   }
 
-  insertNameSegmentsBatch(_names: string[]): void {
-    // no-op — no vocab table on NeuG
+  /** Insert segments for a batch of names (vocab heal path) — parity with
+   *  QueryBuilder.insertNameSegmentsBatch. */
+  insertNameSegmentsBatch(names: string[]): void {
+    const pairs: Array<{ segment: string; name: string }> = [];
+    for (const name of names) this.collectNameSegmentRows(name, pairs);
+    this.insertNameSegmentPairs(pairs);
   }
 
+  /**
+   * Names whose segments cover at least `minWords` distinct PROMPT WORDS —
+   * exact parity with QueryBuilder.getSegmentCoOccurrence, including the
+   * variant→word fold INSIDE the query (count(DISTINCT word), not segment)
+   * and the matches DESC / length(name) ASC ordering. CASE arms and the
+   * IN-list are inlined as escaped literals (this dialect's IN takes
+   * literals); minWords/limit are inlined as integer literals (LIMIT
+   * rejects parameters).
+   */
   getSegmentCoOccurrence(
-    _variants: Array<{ segment: string; word: string }>,
-    _minWords: number,
-    _limit: number,
+    variants: Array<{ segment: string; word: string }>,
+    minWords: number,
+    limit: number,
   ): Array<{ name: string; matches: number }> {
-    return [];
+    if (variants.length === 0) return [];
+    const inList = cypherInList(variants.map(v => v.segment));
+    const whens = variants
+      .map(v => `WHEN '${escapeCypherLiteral(v.segment)}' THEN '${escapeCypherLiteral(v.word)}'`)
+      .join(' ');
+    const result = this.conn.execute(
+      `MATCH (v:NameSegmentVocab) WHERE v.segment IN ${inList}
+       WITH v.name AS name, v.name_len AS name_len,
+            CASE v.segment ${whens} END AS word
+       WITH name, name_len, count(DISTINCT word) AS matches
+       WHERE matches >= ${Math.max(0, Math.floor(minWords))}
+       RETURN name, matches
+       ORDER BY matches DESC, name_len ASC
+       LIMIT ${Math.max(0, Math.floor(limit))}`,
+      'read'
+    );
+    return result.toArray().map(row => ({ name: row[0], matches: Number(row[1]) }));
   }
 
-  getSegmentNameCounts(_segments: string[]): Map<string, number> {
-    return new Map();
+  /** How many distinct names each segment appears in — parity with
+   *  QueryBuilder.getSegmentNameCounts. Rows are unique per (segment, name)
+   *  by PK, so count(*) IS the distinct-name count. */
+  getSegmentNameCounts(segments: string[]): Map<string, number> {
+    const out = new Map<string, number>();
+    if (segments.length === 0) return out;
+    for (let i = 0; i < segments.length; i += NEUG_IN_CHUNK) {
+      const chunk = segments.slice(i, i + NEUG_IN_CHUNK);
+      const result = this.conn.execute(
+        `MATCH (v:NameSegmentVocab) WHERE v.segment IN ${cypherInList(chunk)}
+         RETURN v.segment, count(*)`,
+        'read'
+      );
+      for (const row of result) {
+        out.set(row[0], Number(row[1]));
+      }
+    }
+    return out;
   }
 
-  getNamesForSegment(_segment: string, _limit: number): string[] {
-    return [];
+  /** Names containing the given segment (rare-single-word tier) — parity
+   *  with QueryBuilder.getNamesForSegment; ORDER BY length(name) ASC is
+   *  served by the stored name_len (this dialect has no length(STRING)). */
+  getNamesForSegment(segment: string, limit: number): string[] {
+    const result = this.conn.execute(
+      `MATCH (v:NameSegmentVocab) WHERE v.segment = $segment
+       RETURN v.name
+       ORDER BY v.name_len ASC
+       LIMIT ${Math.max(0, Math.floor(limit))}`,
+      'read', { segment }
+    );
+    return result.toArray().map(row => row[0]);
   }
 
   // ===========================================================================
