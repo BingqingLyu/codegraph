@@ -22,6 +22,7 @@ import {
   SearchResult,
 } from '../types';
 import { safeJsonParse } from '../utils';
+import { referenceNameTail } from './queries';
 import { kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
 import { parseQuery, boundedEditDistance } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
@@ -98,15 +99,29 @@ const SCHEMA_DDL = [
     decorators STRING, type_parameters STRING, updated_at INT64,
     PRIMARY KEY(id)
   )`,
+  // `generated` mirrors the SQLite files.generated column (schema v9): the
+  // tool-generated flag consulted by getGeneratedPathsAmong /
+  // countGeneratedFiles. Databases created before this column existed must
+  // be rebuilt (CREATE ... IF NOT EXISTS won't add it).
   `CREATE NODE TABLE IF NOT EXISTS CodeFile (
     path STRING, content_hash STRING, language STRING,
     size INT64, modified_at INT64, indexed_at INT64, node_count INT64, errors STRING,
+    generated INT64,
     PRIMARY KEY(path)
   )`,
+  // ref_id is INT64 (not STRING) so the batched resolution loop's keyset
+  // pagination (getUnresolvedReferencesBatchAfter: ref_id > ? ORDER BY
+  // ref_id) enumerates in NUMERIC order. It is NOT named `id` because the
+  // neug binder requires same-named properties to share one type across ALL
+  // node tables, and CodeNode.id is STRING. status/name_tail mirror the
+  // SQLite unresolved_refs lifecycle (#1240): rows are inserted 'pending',
+  // a completed resolution pass deletes resolved ones and parks the rest as
+  // 'failed' with their name tail for retry-on-redefinition.
   `CREATE NODE TABLE IF NOT EXISTS UnresolvedRef (
-    id STRING, from_node_id STRING, reference_name STRING, reference_kind STRING,
+    ref_id INT64, from_node_id STRING, reference_name STRING, reference_kind STRING,
     line INT64, col INT64, candidates STRING, file_path STRING, language STRING,
-    PRIMARY KEY(id)
+    status STRING, name_tail STRING,
+    PRIMARY KEY(ref_id)
   )`,
   `CREATE NODE TABLE IF NOT EXISTS ProjectMeta (
     key STRING, value STRING, updated_at INT64,
@@ -172,6 +187,26 @@ function cypherInList(values: readonly string[]): string {
   return '[' + values.map(v => `'${escapeCypherLiteral(v)}'`).join(', ') + ']';
 }
 
+/**
+ * Edge identity key mirroring SQLite's UNIQUE idx_edges_identity columns
+ * (source, target, kind, IFNULL(line,-1), IFNULL(col,-1)) — the dedup key
+ * INSERT OR IGNORE conflicts on there. NeuG's CREATE has no conflict target,
+ * so the write paths dedup against this key in-memory instead.
+ */
+function edgeIdentityKey(
+  source: string, target: string, kind: string,
+  line: number | undefined | null, col: number | undefined | null
+): string {
+  return `${source}\u0000${target}\u0000${kind}\u0000${line ?? -1}\u0000${col ?? -1}`;
+}
+
+/**
+ * Chunk size for literal IN-lists. SQLite chunks under its bound-parameter
+ * limit; NeuG's lists are inlined Cypher literals, so the chunking here
+ * bounds QUERY SIZE instead (a few hundred escaped strings per statement).
+ */
+const NEUG_IN_CHUNK = 256;
+
 function isLowValueFile(filePath: string): boolean {
   const lp = filePath.toLowerCase();
   return (
@@ -192,6 +227,10 @@ function isLowValueFile(filePath: string): boolean {
 
 function rowToUnresolved(row: any[]): UnresolvedReference {
   return {
+    // row[0] is the INT64 primary key — surfaced as rowId so the batched
+    // resolution loop's cleanup targets exactly the rows it processed
+    // (deleteReferencesByRowIds / markReferencesFailedByRowIds, #1269).
+    rowId: Number(row[0]),
     fromNodeId: row[1],
     referenceName: row[2],
     referenceKind: row[3] as EdgeKind,
@@ -213,9 +252,46 @@ export class NeuGQueryBuilder {
   private nodeCache: Map<string, Node> = new Map();
   private readonly maxCacheSize = 1000;
   private unresolvedIdCounter = 0;
+  private unresolvedIdSeeded = false;
+  /** Normalized project-name tokens (#720) — parity with QueryBuilder. */
+  private projectNameTokens: Set<string> = new Set();
+  /**
+   * Synthetic edge-id registry for the rebind pass. SQLite edges have a
+   * rowid primary key that getResolutionEdgesByTargetName returns and
+   * deleteEdgesByIds consumes; NeuG rels have no such key, so edges loaded
+   * by getResolutionEdgesByTargetName are assigned session-unique ids here
+   * and deleteEdgesByIds matches them back by their full property tuple.
+   */
+  private edgeIdCounter = 0;
+  private edgeIdMap = new Map<number, {
+    source: string; target: string; kind: string;
+    metadata: string; line: number; col: number; provenance: string;
+  }>();
 
   constructor(conn: NeuGConnection) {
     this.conn = conn;
+  }
+
+  /**
+   * Next UnresolvedRef primary key. Lazily seeded from max(id) so a fresh
+   * QueryBuilder over an EXISTING database continues above the stored keys
+   * instead of restarting at 1 and colliding with them.
+   */
+  private nextUnresolvedId(): number {
+    if (!this.unresolvedIdSeeded) {
+      this.unresolvedIdSeeded = true;
+      try {
+        const rows = this.conn.execute('MATCH (r:UnresolvedRef) RETURN max(r.ref_id)', 'read').toArray();
+        const maxId = rows[0]?.[0];
+        if (maxId !== null && maxId !== undefined) {
+          this.unresolvedIdCounter = Number(maxId);
+        }
+      } catch {
+        // Fresh database (or table not yet created) — start from 0.
+      }
+    }
+    this.unresolvedIdCounter++;
+    return this.unresolvedIdCounter;
   }
 
   /**
@@ -414,12 +490,17 @@ export class NeuGQueryBuilder {
 
   getNodesByName(name: string): Node[] {
     const result = this.conn.execute(
+      // ORDER BY is load-bearing (CG-33): resolution binds an ambiguous
+      // reference to the FIRST candidate, and (file_path, start_line) is a
+      // property of the code — matches the SQLite reader so both backends
+      // pick the same candidate.
       `MATCH (n:CodeNode {name: $name})
        RETURN n.id, n.kind, n.name, n.qualified_name, n.file_path, n.language,
               n.start_line, n.end_line, n.start_column, n.end_column,
               n.docstring, n.signature, n.visibility,
               n.is_exported, n.is_async, n.is_static, n.is_abstract,
-              n.decorators, n.type_parameters, n.updated_at`,
+              n.decorators, n.type_parameters, n.updated_at
+       ORDER BY n.file_path, n.start_line`,
       'read', { name }
     );
     return result.toArray().map(rowToNode);
@@ -583,9 +664,39 @@ export class NeuGQueryBuilder {
   }
 
   insertEdges(edges: Edge[]): void {
+    // Identity-dedup within the batch: SQLite's edges table dedups through
+    // the UNIQUE identity index (source, target, kind, line, col) that
+    // INSERT OR IGNORE conflicts on (#1034); NeuG's CREATE has no conflict
+    // target, so the same edge emitted twice in one batch would otherwise
+    // materialize as duplicate rels.
+    const seen = new Set<string>();
     for (const edge of edges) {
+      const key = edgeIdentityKey(edge.source, edge.target, edge.kind, edge.line, edge.column);
+      if (seen.has(key)) continue;
+      seen.add(key);
       this.insertEdge(edge);
     }
+  }
+
+  /**
+   * Store one file's whole extraction bundle — nodes, edges, unresolved refs,
+   * and the file record. The NeuG counterpart of QueryBuilder.storeFileBundle
+   * (the bulk-index path calls this once per file, in file order). Edges MUST
+   * already be endpoint-filtered by the caller, exactly as on the SQLite path.
+   * NeuG connections auto-commit per statement, so there is no transaction to
+   * wrap; a mid-bundle failure leaves a partial file that the next sync's
+   * per-file delete+re-store heals.
+   */
+  storeFileBundle(bundle: {
+    nodes: Node[];
+    edges: Edge[];
+    refs: UnresolvedReference[];
+    file: FileRecord;
+  }): void {
+    this.insertNodes(bundle.nodes);
+    if (bundle.edges.length > 0) this.insertEdges(bundle.edges);
+    if (bundle.refs.length > 0) this.insertUnresolvedRefsBatch(bundle.refs);
+    this.upsertFile(bundle.file);
   }
 
   deleteEdgesBySource(sourceId: string): void {
@@ -683,11 +794,14 @@ export class NeuGQueryBuilder {
       indexedAt: file.indexedAt,
       nodeCount: file.nodeCount,
       errors: file.errors ? JSON.stringify(file.errors) : '',
+      // Always REWRITTEN — a file that loses its banner in an edit must lose
+      // the flag on the next sync (parity with SQLite upsertFile).
+      generated: file.generated ? 1 : 0,
     };
     const setClause = `
          f.content_hash = $contentHash, f.language = $language,
          f.size = $size, f.modified_at = $modifiedAt, f.indexed_at = $indexedAt,
-         f.node_count = $nodeCount, f.errors = $errors`;
+         f.node_count = $nodeCount, f.errors = $errors, f.generated = $generated`;
     this.conn.execute(
       `MERGE (f:CodeFile {path: $path})
        ON CREATE SET ${setClause}
@@ -747,16 +861,16 @@ export class NeuGQueryBuilder {
   // ===========================================================================
 
   insertUnresolvedRef(ref: UnresolvedReference): void {
-    this.unresolvedIdCounter++;
     this.conn.execute(
       `CREATE (r:UnresolvedRef {
-        id: $id, from_node_id: $fromNodeId, reference_name: $refName,
+        ref_id: $id, from_node_id: $fromNodeId, reference_name: $refName,
         reference_kind: $refKind, line: $line, col: $col,
-        candidates: $candidates, file_path: $filePath, language: $language
+        candidates: $candidates, file_path: $filePath, language: $language,
+        status: 'pending', name_tail: ''
       })`,
       'update',
       {
-        id: String(this.unresolvedIdCounter),
+        id: this.nextUnresolvedId(),
         fromNodeId: ref.fromNodeId,
         refName: ref.referenceName,
         refKind: ref.referenceKind,
@@ -785,7 +899,7 @@ export class NeuGQueryBuilder {
   getUnresolvedByName(name: string): UnresolvedReference[] {
     const result = this.conn.execute(
       `MATCH (r:UnresolvedRef {reference_name: $name})
-       RETURN r.id, r.from_node_id, r.reference_name, r.reference_kind,
+       RETURN r.ref_id, r.from_node_id, r.reference_name, r.reference_kind,
               r.line, r.col, r.candidates, r.file_path, r.language`,
       'read', { name }
     );
@@ -795,7 +909,7 @@ export class NeuGQueryBuilder {
   getUnresolvedReferences(): UnresolvedReference[] {
     const result = this.conn.execute(
       `MATCH (r:UnresolvedRef)
-       RETURN r.id, r.from_node_id, r.reference_name, r.reference_kind,
+       RETURN r.ref_id, r.from_node_id, r.reference_name, r.reference_kind,
               r.line, r.col, r.candidates, r.file_path, r.language`,
       'read'
     );
@@ -803,19 +917,23 @@ export class NeuGQueryBuilder {
   }
 
   getUnresolvedReferencesCount(): number {
+    // PENDING only — mirrors SQLite: rows parked as 'failed' by a completed
+    // pass are retry candidates for the #1240 sweep, not outstanding work.
     const result = this.conn.execute(
-      `MATCH (r:UnresolvedRef) RETURN count(r)`,
+      `MATCH (r:UnresolvedRef) WHERE r.status = 'pending' RETURN count(r)`,
       'read'
     );
     return result.toArray()[0]?.[0] ?? 0;
   }
 
   getUnresolvedReferencesBatch(offset: number, limit: number): UnresolvedReference[] {
+    // PENDING rows in stable id order — mirrors the SQLite reader the
+    // pipelined resolution loop prefetches against.
     const result = this.conn.execute(
-      `MATCH (r:UnresolvedRef)
-       RETURN r.id, r.from_node_id, r.reference_name, r.reference_kind,
+      `MATCH (r:UnresolvedRef) WHERE r.status = 'pending'
+       RETURN r.ref_id, r.from_node_id, r.reference_name, r.reference_kind,
               r.line, r.col, r.candidates, r.file_path, r.language
-       SKIP ${offset} LIMIT ${limit}`,
+       ORDER BY r.ref_id SKIP ${offset} LIMIT ${limit}`,
       'read'
     );
     return result.toArray().map(rowToUnresolved);
@@ -825,7 +943,7 @@ export class NeuGQueryBuilder {
     if (filePaths.length === 0) return [];
     const result = this.conn.execute(
       `MATCH (r:UnresolvedRef) WHERE r.file_path IN ${cypherInList(filePaths)}
-       RETURN r.id, r.from_node_id, r.reference_name, r.reference_kind,
+       RETURN r.ref_id, r.from_node_id, r.reference_name, r.reference_kind,
               r.line, r.col, r.candidates, r.file_path, r.language`,
       'read'
     );
@@ -1122,6 +1240,629 @@ export class NeuGQueryBuilder {
                 LIMIT ${limit}`;
     const result = this.conn.execute(cypher, 'read');
     return result.toArray().map(row => ({ node: rowToNode(row), score: 1 }));
+  }
+
+  // ===========================================================================
+  // Write / Resolution Chain (backfilled from upstream 1.5.0 queries.ts)
+  // ===========================================================================
+
+  /**
+   * Swap the underlying connection in place (QueryBuilder.rebind parity).
+   * The SQLite resolver-worker pool recycles read connections through it;
+   * that pool never runs on NeuG, so in practice this is only reachable if
+   * a caller explicitly hands us a new NeuG connection. Anything without an
+   * `execute` method is ignored rather than corrupting the query layer.
+   */
+  rebind(conn: unknown): void {
+    const candidate = conn as NeuGConnection | null | undefined;
+    if (!candidate || typeof candidate.execute !== 'function') return;
+    this.conn = candidate;
+    this.nodeCache.clear();
+    this.edgeIdMap.clear();
+    this.edgeIdCounter = 0;
+  }
+
+  /** Set the normalized project-name tokens (#720) — QueryBuilder parity. */
+  setProjectNameTokens(tokens: Set<string>): void {
+    this.projectNameTokens = tokens;
+  }
+
+  /** The normalized project-name tokens (#720). */
+  getProjectNameTokens(): Set<string> {
+    return this.projectNameTokens;
+  }
+
+  /**
+   * Most recent index timestamp across all tracked files, or null when
+   * nothing is indexed yet (#329).
+   */
+  getLastIndexedAt(): number | null {
+    const rows = this.conn.execute(
+      'MATCH (f:CodeFile) RETURN max(f.indexed_at)', 'read'
+    ).toArray();
+    const last = rows[0]?.[0];
+    return last === null || last === undefined ? null : Number(last);
+  }
+
+  /**
+   * Keyset pagination over PENDING refs (QueryBuilder.getUnresolvedReferencesBatchAfter
+   * parity): seek past the last-seen id instead of OFFSET-walking, so the
+   * batched resolution loop stays O(batch) per read (§7a.2). INT64 id keeps
+   * the enumeration numeric-ordered.
+   */
+  getUnresolvedReferencesBatchAfter(afterRowId: number, limit: number): UnresolvedReference[] {
+    const result = this.conn.execute(
+      `MATCH (r:UnresolvedRef) WHERE r.status = 'pending' AND r.ref_id > $after
+       RETURN r.ref_id, r.from_node_id, r.reference_name, r.reference_kind,
+              r.line, r.col, r.candidates, r.file_path, r.language
+       ORDER BY r.ref_id LIMIT ${Math.max(0, Math.floor(limit))}`,
+      'read', { after: afterRowId }
+    );
+    return result.toArray().map(rowToUnresolved);
+  }
+
+  /**
+   * Delete unresolved-ref rows by row id — the precise cleanup for refs a
+   * resolution pass actually processed (#1269). Returns rows actually
+   * removed: the batched loop's non-progress guard keys on it (§7a.2).
+   */
+  deleteReferencesByRowIds(rowIds: number[]): number {
+    if (rowIds.length === 0) return 0;
+    let changed = 0;
+    for (let i = 0; i < rowIds.length; i += NEUG_IN_CHUNK) {
+      const chunk = rowIds.slice(i, i + NEUG_IN_CHUNK)
+        .map(id => Math.floor(Number(id)));
+      const inList = `[${chunk.join(', ')}]`;
+      const count = this.conn.execute(
+        `MATCH (r:UnresolvedRef) WHERE r.ref_id IN ${inList} RETURN count(r)`, 'read'
+      ).toArray()[0]?.[0] ?? 0;
+      if (Number(count) > 0) {
+        this.conn.execute(
+          `MATCH (r:UnresolvedRef) WHERE r.ref_id IN ${inList} DELETE r`, 'update'
+        );
+        changed += Number(count);
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Park refs a completed resolution pass could not resolve as
+   * status='failed' with their name tail (#1240) — key-tuple variant.
+   * NeuG SET takes literals only (no parameters), so the tail is inlined
+   * with escaping.
+   */
+  markReferencesFailed(refs: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }>): number {
+    if (refs.length === 0) return 0;
+    let changed = 0;
+    for (const ref of refs) {
+      const count = this.conn.execute(
+        `MATCH (r:UnresolvedRef)
+         WHERE r.from_node_id = $f AND r.reference_name = $n AND r.reference_kind = $k
+         RETURN count(r)`,
+        'read', { f: ref.fromNodeId, n: ref.referenceName, k: ref.referenceKind }
+      ).toArray()[0]?.[0] ?? 0;
+      if (Number(count) === 0) continue;
+      const tail = escapeCypherLiteral(referenceNameTail(ref.referenceName));
+      this.conn.execute(
+        `MATCH (r:UnresolvedRef)
+         WHERE r.from_node_id = $f AND r.reference_name = $n AND r.reference_kind = $k
+         SET r.status = 'failed', r.name_tail = '${tail}'`,
+        'update', { f: ref.fromNodeId, n: ref.referenceName, k: ref.referenceKind }
+      );
+      changed += Number(count);
+    }
+    return changed;
+  }
+
+  /**
+   * Park refs as status='failed' by row id — the precise counterpart of
+   * markReferencesFailed (#1269: a key-tuple flip would inherit sibling rows
+   * in later batches into this row's failure).
+   */
+  markReferencesFailedByRowIds(refs: Array<{ rowId: number; referenceName: string }>): number {
+    if (refs.length === 0) return 0;
+    let changed = 0;
+    for (const ref of refs) {
+      const id = Math.floor(Number(ref.rowId));
+      const count = this.conn.execute(
+        'MATCH (r:UnresolvedRef {ref_id: $id}) RETURN count(r)', 'read', { id }
+      ).toArray()[0]?.[0] ?? 0;
+      if (Number(count) === 0) continue;
+      const tail = escapeCypherLiteral(referenceNameTail(ref.referenceName));
+      this.conn.execute(
+        `MATCH (r:UnresolvedRef {ref_id: $id}) SET r.status = 'failed', r.name_tail = '${tail}'`,
+        'update', { id }
+      );
+      changed += Number(count);
+    }
+    return changed;
+  }
+
+  /**
+   * Failed refs whose name tail matches one of the given symbol names — the
+   * candidates a sync retries after files carrying those names changed
+   * (#1240). Names matching more than perNameCeiling failed refs are skipped
+   * entirely (external/builtin noise like `get`/`map`).
+   */
+  getRetryableFailedReferences(names: string[], perNameCeiling: number = 500): UnresolvedReference[] {
+    if (names.length === 0) return [];
+    const unique = [...new Set(names)];
+    const out: UnresolvedReference[] = [];
+    for (let i = 0; i < unique.length; i += NEUG_IN_CHUNK) {
+      const chunk = unique.slice(i, i + NEUG_IN_CHUNK);
+      const rows = this.conn.execute(
+        `MATCH (r:UnresolvedRef)
+         WHERE r.status = 'failed' AND r.name_tail IN ${cypherInList(chunk)}
+         RETURN r.ref_id, r.from_node_id, r.reference_name, r.reference_kind,
+                r.line, r.col, r.candidates, r.file_path, r.language`,
+        'read'
+      ).toArray();
+      // Per-tail ceiling, folded in JS (the SQLite does it in SQL).
+      const byTail = new Map<string, any[][]>();
+      for (const row of rows) {
+        const tail = referenceNameTail(row[2]);
+        const bucket = byTail.get(tail);
+        if (bucket) bucket.push(row);
+        else byTail.set(tail, [row]);
+      }
+      for (const [, bucket] of byTail) {
+        if (bucket.length <= perNameCeiling) {
+          for (const row of bucket) out.push(rowToUnresolved(row));
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Resolution edges whose TARGET symbol is named one of `names` — the edges
+   * a sync must re-resolve after `names` gained or lost a definition (CG-33).
+   * Excludes provenance='heuristic' (synthesized dispatch edges are not
+   * resolution output). Names matching more than perNameCeiling edges are
+   * skipped entirely. Each returned edge carries a session-unique synthetic
+   * edgeId (NeuG rels have no rowid) that deleteEdgesByIds consumes.
+   */
+  getResolutionEdgesByTargetName(
+    names: string[],
+    perNameCeiling: number = 500
+  ): Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> {
+    if (names.length === 0) return [];
+    const unique = [...new Set(names)];
+    const out: Array<Edge & { edgeId: number; sourceFilePath: string; sourceLanguage: Language }> = [];
+    for (let i = 0; i < unique.length; i += NEUG_IN_CHUNK) {
+      const chunk = unique.slice(i, i + NEUG_IN_CHUNK);
+      const rows = this.conn.execute(
+        `MATCH (src:CodeNode)-[e:CodeEdge]->(tgt:CodeNode)
+         WHERE tgt.name IN ${cypherInList(chunk)} AND e.provenance <> 'heuristic'
+         RETURN e.kind, e.metadata, e.line, e.col, e.provenance,
+                src.id, tgt.id, src.file_path, src.language, tgt.name`,
+        'read'
+      ).toArray();
+      // Per-name ceiling, folded in JS.
+      const byName = new Map<string, any[][]>();
+      for (const row of rows) {
+        const name = row[9];
+        const bucket = byName.get(name);
+        if (bucket) bucket.push(row);
+        else byName.set(name, [row]);
+      }
+      for (const [, bucket] of byName) {
+        if (bucket.length > perNameCeiling) continue;
+        for (const row of bucket) {
+          this.edgeIdCounter++;
+          const edgeId = this.edgeIdCounter;
+          // Store the RAW property tuple so deleteEdgesByIds can match the
+          // exact rel back (metadata/provenance are stored strings; line/col
+          // stored INT64 with 0 as the absent default).
+          this.edgeIdMap.set(edgeId, {
+            source: row[5],
+            target: row[6],
+            kind: row[0],
+            metadata: row[1] ?? '',
+            line: row[2] ?? 0,
+            col: row[3] ?? 0,
+            provenance: row[4] ?? '',
+          });
+          out.push({
+            source: row[5],
+            target: row[6],
+            kind: row[0] as EdgeKind,
+            metadata: row[1] ? safeJsonParse(row[1], undefined) : undefined,
+            line: row[2] || undefined,
+            column: row[3] || undefined,
+            provenance: row[4] as Edge['provenance'],
+            edgeId,
+            sourceFilePath: row[7],
+            sourceLanguage: row[8] as Language,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Delete edges by synthetic id — the rebind pass's half of a re-resolution.
+   * Ids unknown to this session's edgeIdMap contribute nothing (a rel has no
+   * rowid to delete by). Returns rels actually removed.
+   */
+  deleteEdgesByIds(edgeIds: number[]): number {
+    if (edgeIds.length === 0) return 0;
+    let changed = 0;
+    for (const edgeId of edgeIds) {
+      const key = this.edgeIdMap.get(edgeId);
+      if (!key) continue;
+      const params = {
+        src: key.source, tgt: key.target, kind: key.kind,
+        line: key.line, col: key.col, metadata: key.metadata, provenance: key.provenance,
+      };
+      const match = `MATCH (a:CodeNode {id: $src})-[e:CodeEdge]->(b:CodeNode {id: $tgt})
+         WHERE e.kind = $kind AND e.line = $line AND e.col = $col
+           AND e.metadata = $metadata AND e.provenance = $provenance`;
+      const count = this.conn.execute(
+        `${match} RETURN count(e)`, 'read', params
+      ).toArray()[0]?.[0] ?? 0;
+      if (Number(count) > 0) {
+        this.conn.execute(`${match} DELETE e`, 'update', params);
+        changed += Number(count);
+      }
+      this.edgeIdMap.delete(edgeId);
+    }
+    return changed;
+  }
+
+  /**
+   * Cross-file edges whose TARGET is a node in `filePath` and whose SOURCE
+   * is in a different file, paired with the target's (name, kind) so a
+   * re-index can resurrect them onto the target's new ID (#899). All edge
+   * kinds except `contains`.
+   */
+  getCrossFileIncomingEdgesWithTarget(
+    filePath: string
+  ): Array<Edge & { targetName: string; targetKind: NodeKind; sourceFilePath: string; sourceLanguage: Language }> {
+    const result = this.conn.execute(
+      `MATCH (src:CodeNode)-[e:CodeEdge]->(tgt:CodeNode)
+       WHERE tgt.file_path = $fp AND e.kind <> 'contains' AND src.file_path <> $fp
+       RETURN e.kind, e.metadata, e.line, e.col, e.provenance,
+              src.id, tgt.id, tgt.name, tgt.kind, src.file_path, src.language`,
+      'read', { fp: filePath }
+    );
+    return result.toArray().map(row => ({
+      source: row[5],
+      target: row[6],
+      kind: row[0] as EdgeKind,
+      metadata: row[1] ? safeJsonParse(row[1], undefined) : undefined,
+      line: row[2] || undefined,
+      column: row[3] || undefined,
+      provenance: row[4] as Edge['provenance'],
+      targetName: row[7],
+      targetKind: row[8] as NodeKind,
+      sourceFilePath: row[9],
+      sourceLanguage: row[10] as Language,
+    }));
+  }
+
+  /**
+   * Distinct files that DEPEND ON `filePath` — cross-file incoming edges of
+   * any kind except `contains` (QueryBuilder.getDependentFilePaths parity).
+   */
+  getDependentFilePaths(filePath: string): string[] {
+    const result = this.conn.execute(
+      `MATCH (src:CodeNode)-[e:CodeEdge]->(tgt:CodeNode)
+       WHERE tgt.file_path = $fp AND e.kind <> 'contains' AND src.file_path <> $fp
+       RETURN DISTINCT src.file_path`,
+      'read', { fp: filePath }
+    );
+    return result.toArray().map(row => row[0]).filter(Boolean);
+  }
+
+  /**
+   * Distinct files that `filePath` DEPENDS ON — the inverse of
+   * getDependentFilePaths (QueryBuilder.getDependencyFilePaths parity).
+   */
+  getDependencyFilePaths(filePath: string): string[] {
+    const result = this.conn.execute(
+      `MATCH (src:CodeNode)-[e:CodeEdge]->(tgt:CodeNode)
+       WHERE src.file_path = $fp AND e.kind <> 'contains' AND tgt.file_path <> $fp
+       RETURN DISTINCT tgt.file_path`,
+      'read', { fp: filePath }
+    );
+    return result.toArray().map(row => row[0]).filter(Boolean);
+  }
+
+  /**
+   * Nodes whose name starts with `prefix` (QueryBuilder.getNodesByNamePrefix
+   * parity — the range scan stands in for SQLite's index range).
+   */
+  getNodesByNamePrefix(prefix: string, limit = 20): Node[] {
+    const result = this.conn.execute(
+      `MATCH (n:CodeNode) WHERE n.name >= $lo AND n.name < $hi
+       RETURN n.id, n.kind, n.name, n.qualified_name, n.file_path, n.language,
+              n.start_line, n.end_line, n.start_column, n.end_column,
+              n.docstring, n.signature, n.visibility,
+              n.is_exported, n.is_async, n.is_static, n.is_abstract,
+              n.decorators, n.type_parameters, n.updated_at
+       ORDER BY n.name LIMIT ${Math.max(0, Math.floor(limit))}`,
+      'read', { lo: prefix, hi: prefix + '\uFFFF' }
+    );
+    return result.toArray().map(rowToNode);
+  }
+
+  /**
+   * Stream the distinct node names — the resolver's cache warm-up reader.
+   * NeuG result sets are materialized (no open cursor), so this fetches the
+   * full set and yields row by row.
+   */
+  *iterateNodeNames(): IterableIterator<string> {
+    const result = this.conn.execute(
+      'MATCH (n:CodeNode) RETURN DISTINCT n.name', 'read'
+    );
+    for (const row of result) {
+      if (row[0]) yield row[0];
+    }
+  }
+
+  /** All nodes of one kind (framework detection passes). */
+  *iterateNodesByKind(kind: NodeKind): IterableIterator<Node> {
+    const result = this.conn.execute(
+      `MATCH (n:CodeNode {kind: $kind})
+       RETURN n.id, n.kind, n.name, n.qualified_name, n.file_path, n.language,
+              n.start_line, n.end_line, n.start_column, n.end_column,
+              n.docstring, n.signature, n.visibility,
+              n.is_exported, n.is_async, n.is_static, n.is_abstract,
+              n.decorators, n.type_parameters, n.updated_at`,
+      'read', { kind }
+    );
+    for (const row of result) {
+      yield rowToNode(row);
+    }
+  }
+
+  /**
+   * All nodes of one language whose decorators JSON contains the quoted
+   * decorator name (SQLite: `decorators LIKE '%"<name>"%'`). CONTAINS takes
+   * a literal in this dialect, so the quoted name is inlined with escaping.
+   */
+  *iterateNodesByLanguageWithDecorator(language: Language, decorator: string): IterableIterator<Node> {
+    const needle = escapeCypherLiteral(`"${decorator}"`);
+    const result = this.conn.execute(
+      `MATCH (n:CodeNode) WHERE n.language = $lang AND n.decorators CONTAINS '${needle}'
+       RETURN n.id, n.kind, n.name, n.qualified_name, n.file_path, n.language,
+              n.start_line, n.end_line, n.start_column, n.end_column,
+              n.docstring, n.signature, n.visibility,
+              n.is_exported, n.is_async, n.is_static, n.is_abstract,
+              n.decorators, n.type_parameters, n.updated_at`,
+      'read', { lang: language }
+    );
+    for (const row of result) {
+      yield rowToNode(row);
+    }
+  }
+
+  /**
+   * One page of distinct segmentable node names (file basenames and import
+   * specifiers excluded — the vocab gate in QueryBuilder.insertNode). Used
+   * by the batched vocab rebuild; on NeuG the vocab itself is advisory and
+   * stubbed, but the reader stays real so the shared rebuild loop runs.
+   */
+  getDistinctNodeNames(limit: number, offset: number): string[] {
+    const result = this.conn.execute(
+      `MATCH (n:CodeNode) WHERE n.kind <> 'file' AND n.kind <> 'import'
+       RETURN DISTINCT n.name
+       ORDER BY n.name SKIP ${Math.max(0, Math.floor(offset))} LIMIT ${Math.max(0, Math.floor(limit))}`,
+      'read'
+    );
+    return result.toArray().map(row => row[0]);
+  }
+
+  /**
+   * Distinct languages present in the files table — lets the dynamic-edge
+   * synthesizers skip passes for languages the project doesn't contain (#1212).
+   */
+  getDistinctFileLanguages(): Set<string> {
+    const result = this.conn.execute(
+      'MATCH (f:CodeFile) RETURN DISTINCT f.language', 'read'
+    );
+    return new Set(result.toArray().map(row => row[0]).filter(Boolean));
+  }
+
+  /** Distinct node names present in the given files (sync's retry lookup). */
+  getNodeNamesByFiles(filePaths: string[]): string[] {
+    if (filePaths.length === 0) return [];
+    const names = new Set<string>();
+    for (let i = 0; i < filePaths.length; i += NEUG_IN_CHUNK) {
+      const chunk = filePaths.slice(i, i + NEUG_IN_CHUNK);
+      const rows = this.conn.execute(
+        `MATCH (n:CodeNode) WHERE n.file_path IN ${cypherInList(chunk)}
+         RETURN DISTINCT n.name`,
+        'read'
+      ).toArray();
+      for (const row of rows) if (row[0]) names.add(row[0]);
+    }
+    return [...names];
+  }
+
+  /**
+   * Distinct `file\0name` pairs defined by the given files — sync's
+   * definition delta (CG-33): keying by file sees a name that MOVES between
+   * two changed files as one removal plus one addition, unlike a bare name
+   * set where it cancels out.
+   */
+  getNodeNamePairsByFiles(filePaths: string[]): Set<string> {
+    const pairs = new Set<string>();
+    if (filePaths.length === 0) return pairs;
+    for (let i = 0; i < filePaths.length; i += NEUG_IN_CHUNK) {
+      const chunk = filePaths.slice(i, i + NEUG_IN_CHUNK);
+      const rows = this.conn.execute(
+        `MATCH (n:CodeNode) WHERE n.file_path IN ${cypherInList(chunk)}
+         RETURN DISTINCT n.file_path, n.name`,
+        'read'
+      ).toArray();
+      for (const row of rows) {
+        if (row[0] && row[1]) pairs.add(`${row[0]}\u0000${row[1]}`);
+      }
+    }
+    return pairs;
+  }
+
+  /**
+   * Which of `filePaths` the index flagged as tool-generated (schema v9
+   * parity). Defensive try/catch: a NeuG database created before the
+   * `generated` column existed fails the property lookup — degrade to "no
+   * content signal" (callers still union the path-convention check) instead
+   * of breaking search ranking until the database is rebuilt.
+   */
+  getGeneratedPathsAmong(filePaths: Iterable<string>): Set<string> {
+    const unique = [...new Set(filePaths)];
+    const found = new Set<string>();
+    if (unique.length === 0) return found;
+    try {
+      for (let i = 0; i < unique.length; i += NEUG_IN_CHUNK) {
+        const chunk = unique.slice(i, i + NEUG_IN_CHUNK);
+        const rows = this.conn.execute(
+          `MATCH (f:CodeFile) WHERE f.generated = 1 AND f.path IN ${cypherInList(chunk)}
+           RETURN f.path`,
+          'read'
+        ).toArray();
+        for (const row of rows) found.add(row[0]);
+      }
+    } catch {
+      // Pre-`generated` database — no content signal available.
+    }
+    return found;
+  }
+
+  /**
+   * A reusable `(path) => boolean` over a bounded candidate list, unioning
+   * the indexed flag with the path convention (generatedPredicateFor parity).
+   */
+  generatedPredicateFor(filePaths: Iterable<string>): (filePath: string) => boolean {
+    const flagged = this.getGeneratedPathsAmong(filePaths);
+    return (filePath: string) => flagged.has(filePath) || isGeneratedFile(filePath);
+  }
+
+  /**
+   * Which of `filePaths` are AMBIENT DECLARATION files (CG-28) — declare
+   * nothing but type-level kinds, originate no calls/instantiates, and
+   * nothing else in the index points at them. Mirrors the four-condition
+   * SQLite rule; the counting folds happen in JS.
+   */
+  getAmbientDeclarationPathsAmong(filePaths: Iterable<string>): Set<string> {
+    const unique = [...new Set(filePaths)];
+    const found = new Set<string>();
+    if (unique.length === 0) return found;
+
+    for (let i = 0; i < unique.length; i += NEUG_IN_CHUNK) {
+      const chunk = unique.slice(i, i + NEUG_IN_CHUNK);
+      const rows = this.conn.execute(
+        `MATCH (n:CodeNode) WHERE n.file_path IN ${cypherInList(chunk)}
+         RETURN n.file_path, n.kind`,
+        'read'
+      ).toArray();
+      // Conditions (1)+(2): at least one declared symbol, and EVERY declared
+      // symbol is type-level. file/import/export/parameter are structural
+      // bookkeeping — they neither qualify nor disqualify.
+      const BOOKKEEPING = new Set(['file', 'import', 'export', 'parameter']);
+      const TYPE_LEVEL = new Set(['interface', 'type_alias', 'enum', 'enum_member', 'namespace']);
+      const declared = new Map<string, number>();
+      const typeDeclared = new Map<string, number>();
+      for (const row of rows) {
+        const fp = row[0];
+        const kind = row[1];
+        if (BOOKKEEPING.has(kind)) continue;
+        declared.set(fp, (declared.get(fp) ?? 0) + 1);
+        if (TYPE_LEVEL.has(kind)) typeDeclared.set(fp, (typeDeclared.get(fp) ?? 0) + 1);
+      }
+      let candidates: string[] = [];
+      for (const [fp, n] of declared) {
+        if (n > 0 && n === (typeDeclared.get(fp) ?? 0)) candidates.push(fp);
+      }
+      if (candidates.length === 0) continue;
+
+      const disqualify = (cypher: (list: string) => string): void => {
+        if (candidates.length === 0) return;
+        const hit = new Set(
+          this.conn.execute(cypher(cypherInList(candidates)), 'read')
+            .toArray().map(row => row[0])
+        );
+        candidates = candidates.filter(p => !hit.has(p));
+      };
+      // (3) originates behaviour
+      disqualify(list =>
+        `MATCH (n:CodeNode)-[e:CodeEdge]->()
+         WHERE e.kind IN ['calls', 'instantiates'] AND n.file_path IN ${list}
+         RETURN DISTINCT n.file_path`);
+      // (4) something outside the file depends on it
+      disqualify(list =>
+        `MATCH (s:CodeNode)-[e:CodeEdge]->(t:CodeNode)
+         WHERE t.file_path IN ${list} AND s.file_path <> t.file_path
+         RETURN DISTINCT t.file_path`);
+      for (const p of candidates) found.add(p);
+    }
+    return found;
+  }
+
+  /** A reusable `(path) => boolean` ambient-declaration test (parity). */
+  ambientDeclarationPredicateFor(filePaths: Iterable<string>): (filePath: string) => boolean {
+    const flagged = this.getAmbientDeclarationPathsAmong(filePaths);
+    return (filePath: string) => flagged.has(filePath);
+  }
+
+  /** How many indexed files carry the generated flag (surfaced by status). */
+  countGeneratedFiles(): number {
+    try {
+      const rows = this.conn.execute(
+        'MATCH (f:CodeFile) WHERE f.generated = 1 RETURN count(f)', 'read'
+      ).toArray();
+      return Number(rows[0]?.[0] ?? 0);
+    } catch {
+      return 0; // pre-`generated` database
+    }
+  }
+
+  // ===========================================================================
+  // Name-segment vocabulary — advisory stubs
+  //
+  // The segment vocabulary is a SQLite table (name_segment_vocab) behind the
+  // prompt-hook search gate; upstream callers wrap every access in
+  // "vocab is advisory" try/catch. NeuG has no such table: the methods exist
+  // so the shared paths type-check and run, reporting a permanently
+  // "populated" vocabulary that contributes no matches — which suppresses
+  // sync's backfill loop (it could never populate anything here) while
+  // search degrades to the non-segmented tiers.
+  // ===========================================================================
+
+  clearNameSegmentVocab(): void {
+    // no-op — no vocab table on NeuG
+  }
+
+  /**
+   * Reports "not empty" so sync's vocab-heal loop (gated on emptiness) never
+   * runs a backfill that this backend cannot populate.
+   */
+  isNameSegmentVocabEmpty(): boolean {
+    return false;
+  }
+
+  insertNameSegmentsBatch(_names: string[]): void {
+    // no-op — no vocab table on NeuG
+  }
+
+  getSegmentCoOccurrence(
+    _variants: Array<{ segment: string; word: string }>,
+    _minWords: number,
+    _limit: number,
+  ): Array<{ name: string; matches: number }> {
+    return [];
+  }
+
+  getSegmentNameCounts(_segments: string[]): Map<string, number> {
+    return new Map();
+  }
+
+  getNamesForSegment(_segment: string, _limit: number): string[] {
+    return [];
   }
 
   // ===========================================================================

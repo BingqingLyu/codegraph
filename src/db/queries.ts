@@ -127,7 +127,7 @@ interface UnresolvedRefRow {
  * when a ref is marked failed, so the #1240 retry lookup can match dotted
  * refs against newly-added node names.
  */
-function referenceNameTail(referenceName: string): string {
+export function referenceNameTail(referenceName: string): string {
   const idx = Math.max(referenceName.lastIndexOf('.'), referenceName.lastIndexOf(':'));
   return idx >= 0 ? referenceName.slice(idx + 1) : referenceName;
 }
