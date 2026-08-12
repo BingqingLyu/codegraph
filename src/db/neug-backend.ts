@@ -910,6 +910,7 @@ export class NeuGQueryBuilder {
       edgesByKind,
       filesByLanguage,
       dbSizeBytes: 0,
+      walSizeBytes: 0, // NeuG has no WAL sidecar
       lastUpdated: Date.now(),
     };
   }

@@ -553,7 +553,10 @@ export class CodeGraph {
             // Store-writer offload is fresh-DB-only: with any pre-existing
             // data the store path must read (existing-file checks, cross-file
             // edge snapshots) and delete, which belongs on one thread.
-            freshDb ? { dbPath: this.db.getPath(), fastInit } : null
+            // SQLite-only: the worker opens dbPath on its OWN SQLite
+            // connection (store-worker.ts), which a NeuG database path can't
+            // serve — NeuG stores through the main-thread queries object.
+            (freshDb && this.backendType === 'sqlite') ? { dbPath: this.db.getPath(), fastInit } : null
           );
         } finally {
           if (freshDb) {
@@ -1235,23 +1238,31 @@ export class CodeGraph {
     // whole phase's write volume (22GB on a 4.6GB DB at kernel scale).
     backpressure?: () => Promise<void> | null
   ): Promise<ResolutionResult> {
-    return this.resolver.resolveAndPersistBatched(onProgress, undefined, onSynthesisProgress, {
-      dbPath: this.db.getPath(),
-      // Bulk-edge-load hooks: on big runs the resolver drops the non-unique
-      // edge indexes for the batch loop and recreates them before synthesis
-      // (which reads kind-keyed). Concurrent readers (a daemon serving this
-      // project mid-index) stay CORRECT during the window — target/kind reads
-      // just degrade to scans until the recreate.
-      bulkEdgeLoad: {
-        begin: () => this.db.beginBulkEdgeLoad(),
-        end: () => this.db.endBulkEdgeLoad(),
-      },
-      refIndexLoad: {
-        begin: () => this.db.beginBulkRefLoad(),
-        end: () => this.db.endBulkRefLoad(),
-      },
-      backpressure,
-    });
+    // The parallel config is SQLite-only: resolver-worker opens dbPath on its
+    // own read-only SQLite connection, which a NeuG database path can't
+    // serve. NeuG resolves sequentially through the duck-typed queries object
+    // (the bulk-edge/ref index hooks are no-ops there, and the WAL valve is
+    // never constructed, so nothing of value is lost).
+    const parallel = this.backendType === 'sqlite'
+      ? {
+          dbPath: this.db.getPath(),
+          // Bulk-edge-load hooks: on big runs the resolver drops the non-unique
+          // edge indexes for the batch loop and recreates them before synthesis
+          // (which reads kind-keyed). Concurrent readers (a daemon serving this
+          // project mid-index) stay CORRECT during the window — target/kind reads
+          // just degrade to scans until the recreate.
+          bulkEdgeLoad: {
+            begin: () => this.db.beginBulkEdgeLoad(),
+            end: () => this.db.endBulkEdgeLoad(),
+          },
+          refIndexLoad: {
+            begin: () => this.db.beginBulkRefLoad(),
+            end: () => this.db.endBulkRefLoad(),
+          },
+          backpressure,
+        }
+      : undefined;
+    return this.resolver.resolveAndPersistBatched(onProgress, undefined, onSynthesisProgress, parallel);
   }
 
   /**

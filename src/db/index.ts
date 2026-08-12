@@ -788,6 +788,26 @@ function statInode(p: string): string | null {
 }
 
 /**
+ * Total size in bytes of all regular files under a directory (recursive).
+ * A NeuG database lives at its path as a DIRECTORY of files, so this is the
+ * NeuG counterpart of stat'ing the single SQLite file. Throws on a missing
+ * path; callers that want best-effort semantics catch and default.
+ */
+function dirSizeBytes(dir: string): number {
+  let total = 0;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      total += dirSizeBytes(full);
+    } else if (entry.isFile()) {
+      total += fs.statSync(full).size;
+    }
+  }
+  return total;
+}
+
+/**
  * Default database filename
  */
 export const DATABASE_FILENAME = 'codegraph.db';
@@ -961,6 +981,113 @@ export class NeuGDatabaseConnection {
     } catch {
       return 0;
     }
+  }
+
+  /**
+   * SQLite-only escape hatch: NeuG has no raw SQLite handle. Every
+   * union-typed call site in CodeGraph is a SQLite pragma tuning path
+   * wrapped in try/catch (fast-init journal mode, WAL restore), so throwing
+   * lands exactly in the intended "keep current mode" fallback. An unguarded
+   * caller would surface immediately instead of silently no-op'ing.
+   */
+  getDb(): SqliteDatabase {
+    throw new Error('getDb() is not supported on the NeuG backend (no SQLite handle)');
+  }
+
+  /** NeuG has no WAL — the auto-checkpoint interval is always "disabled". */
+  getWalAutocheckpoint(): number {
+    return 0;
+  }
+
+  /** NeuG has no WAL to tune. */
+  setWalAutocheckpoint(_pages: number): void {
+    // no-op
+  }
+
+  /** NeuG has no `-wal` sidecar. */
+  getWalSizeBytes(): number {
+    return 0;
+  }
+
+  /**
+   * Total size in bytes of the NeuG database DIRECTORY (NeuG stores its
+   * database as a directory of files at dbPath). Best-effort: 0 on any
+   * error. Only consumed by the WAL valve's threshold scaling, which never
+   * runs on NeuG (the valve is gated on journal mode 'wal').
+   */
+  getDbFileSizeBytes(): number {
+    try {
+      return dirSizeBytes(this.dbPath);
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * NeuG checkpoint machinery — the WAL valve is never constructed on this
+   * backend (callers gate on `getJournalMode() === 'wal'`), so these only
+   * exist to satisfy the WalCheckpointHost shape; they report "nothing to
+   * checkpoint".
+   */
+  async checkpointWalPassive(): Promise<{ busy: number; log: number; checkpointed: number } | null> {
+    return null;
+  }
+
+  async checkpointWalTruncate(): Promise<{ busy: number; log: number; checkpointed: number } | null> {
+    return null;
+  }
+
+  /**
+   * Stale-handle detection (#925) is SQLite inode semantics: NeuG always
+   * reports "not replaced", so `reopenIfReplaced` never fires on this
+   * backend. (A NeuG directory could grow equivalent detection later; the
+   * conservative answer keeps the SQLite-only heal path from ever running
+   * against a graph database.)
+   */
+  isReplacedOnDisk(): boolean {
+    return false;
+  }
+
+  // ===========================================================================
+  // Bulk-load windows — no-ops on NeuG
+  //
+  // On SQLite these bracket mass inserts with FTS-trigger drops / secondary
+  // index drops and one-shot rebuilds. NeuG has neither FTS triggers nor
+  // SQLite secondary indexes, so the windows have no counterpart; the hooks
+  // exist so the shared indexAll/sync/resolution paths type-check and run
+  // unchanged. Signatures mirror DatabaseConnection exactly.
+  // ===========================================================================
+
+  beginBulkNodeLoad(): void {
+    // no-op
+  }
+
+  endBulkNodeLoad(): void {
+    // no-op
+  }
+
+  beginBulkParseLoad(): void {
+    // no-op
+  }
+
+  async endBulkParseLoad(): Promise<void> {
+    // no-op
+  }
+
+  beginBulkEdgeLoad(): void {
+    // no-op
+  }
+
+  async endBulkEdgeLoad(): Promise<void> {
+    // no-op
+  }
+
+  beginBulkRefLoad(): void {
+    // no-op
+  }
+
+  async endBulkRefLoad(): Promise<void> {
+    // no-op
   }
 
   optimize(): void {

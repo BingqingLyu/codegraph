@@ -44,7 +44,19 @@
  * mode when hardware genuinely can't keep up with the append rate.
  */
 
-import type { DatabaseConnection } from './index';
+/**
+ * The minimal connection surface the valve needs. `DatabaseConnection`
+ * satisfies it with the real WAL machinery; `NeuGDatabaseConnection`
+ * satisfies it trivially (zero WAL sizes, null checkpoints) — the valve is
+ * only ever CONSTRUCTED for a WAL-mode SQLite connection anyway (callers
+ * gate on `getJournalMode() === 'wal'`, which NeuG never reports), so the
+ * interface exists purely so a union-typed connection passes the type check.
+ */
+export interface WalCheckpointHost {
+  getWalSizeBytes(): number;
+  checkpointWalPassive(): Promise<{ busy: number; log: number; checkpointed: number } | null>;
+  checkpointWalTruncate(): Promise<{ busy: number; log: number; checkpointed: number } | null>;
+}
 
 /** Soft WAL-growth threshold (MB) that triggers an off-thread passive checkpoint. */
 const DEFAULT_WAL_VALVE_MB = 256;
@@ -106,7 +118,7 @@ export class WalCheckpointValve {
   private futileUntil = 0;
 
   constructor(
-    private readonly db: DatabaseConnection,
+    private readonly db: WalCheckpointHost,
     softMb: number = resolveWalValveMb(process.env.CODEGRAPH_WAL_VALVE_MB),
     private readonly intervalMs: number = CHECK_INTERVAL_MS,
     log: (msg: string) => void = () => {}
