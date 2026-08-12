@@ -587,23 +587,61 @@ export class NeuGQueryBuilder {
     let results: SearchResult[] = [];
 
     if (text) {
-      // NeuG CONTAINS requires a string literal (parameters not supported for regex-compiled predicates)
-      const escaped = escapeCypherLiteral(text);
-      let cypher = `MATCH (n:CodeNode) WHERE n.name CONTAINS '${escaped}'`;
+      // SQLite's candidate pool is an FTS5 match over id/name/qualified_name/
+      // docstring/signature (case-insensitive token prefixes, BM25 weights
+      // 20/5/1/2) UNION a case-insensitive LIKE substring over name +
+      // qualified_name. NeuG has no FTS, and the engine's CONTAINS is
+      // unreliable as a substitute — probe-verified to silently return false
+      // on strings with newlines, non-ASCII bytes, or ~1KB+ in length, which
+      // describes most docstrings. So: kind/language filters run in-DB
+      // (reliable equality predicates) and the text match is a JS-side
+      // case-insensitive substring scan over the same fields SQLite covers.
+      // File-node ids are "file:<relative path>", so FTS matches path words
+      // for file nodes — mirrored via file_path. BM25 ranking can't be
+      // reproduced; the shared multi-signal rescore below does the ordering.
+      const terms = text.split(/\s+/).filter(t => t.length > 0).map(t => t.toLowerCase());
+      let cypher = `MATCH (n:CodeNode)`;
+      const conds: string[] = [];
       if (kinds && kinds.length > 0) {
-        cypher += ` AND n.kind IN ${cypherInList(kinds)}`;
+        conds.push(`n.kind IN ${cypherInList(kinds)}`);
       }
       if (languages && languages.length > 0) {
-        cypher += ` AND n.language IN ${cypherInList(languages)}`;
+        conds.push(`n.language IN ${cypherInList(languages)}`);
       }
+      if (conds.length > 0) cypher += ` WHERE ${conds.join(' AND ')}`;
       cypher += ` RETURN n.id, n.kind, n.name, n.qualified_name, n.file_path, n.language,
                          n.start_line, n.end_line, n.start_column, n.end_column,
                          n.docstring, n.signature, n.visibility,
                          n.is_exported, n.is_async, n.is_static, n.is_abstract,
-                         n.decorators, n.type_parameters, n.updated_at
-                  LIMIT ${limit * 5}`;
+                         n.decorators, n.type_parameters, n.updated_at`;
       const r = this.conn.execute(cypher, 'read');
-      results = r.toArray().map(row => ({ node: rowToNode(row), score: 1 }));
+      // Field rank mirrors SQLite's BM25 column weights — name(20) >
+      // qualified_name(5) > signature(2) > docstring(1), id(0, here the file
+      // path of file nodes) lowest. Sorting the pool by best-matching field
+      // before the slice keeps exact name matches inside the fetch window
+      // even for ubiquitous words ("get"), approximating BM25's name
+      // dominance; a bare storage-order slice buries them under docstring
+      // hits and drops them past the cutoff explore resolves from.
+      const textOf = (row: any[]): string[] => [
+        (row[2] ?? '').toLowerCase(),  // name
+        (row[3] ?? '').toLowerCase(),  // qualified_name
+        (row[11] ?? '').toLowerCase(), // signature
+        (row[10] ?? '').toLowerCase(), // docstring
+      ];
+      const bestFieldRank = (row: any[]): number => {
+        const fields = textOf(row);
+        for (let i = 0; i < fields.length; i++) {
+          if (terms.some(t => fields[i]!.includes(t))) return i;
+        }
+        return 4; // file-path-only match
+      };
+      const matched = r.toArray().filter(row => {
+        if (terms.some(t => textOf(row).some(f => f.includes(t)))) return true;
+        const filePath = row[1] === 'file' ? (row[4] ?? '').toLowerCase() : '';
+        return filePath !== '' && terms.some(t => filePath.includes(t));
+      });
+      matched.sort((a, b) => bestFieldRank(a) - bestFieldRank(b));
+      results = matched.slice(0, limit * 5).map(row => ({ node: rowToNode(row), score: 1 }));
     } else {
       // Filter-only search
       let cypher = `MATCH (n:CodeNode) WHERE true`;
@@ -690,8 +728,13 @@ export class NeuGQueryBuilder {
         tgt: edge.target,
         kind: edge.kind,
         metadata: edge.metadata ? JSON.stringify(edge.metadata) : '',
-        line: edge.line ?? 0,
-        col: edge.column ?? 0,
+        // -1 sentinel for absent line/col (NOT 0): SQLite keeps NULL and 0
+        // distinct edges apart (IFNULL(line,-1) in the identity index) and
+        // real col=0 edges exist; this dialect coerces null params to 0 for
+        // INT64, so -1 carries "absent" (matches edgeIdentityKey's ?? -1).
+        // Readers map it back to undefined.
+        line: edge.line ?? -1,
+        col: edge.column ?? -1,
         provenance: edge.provenance ?? '',
       }
     );
@@ -763,9 +806,9 @@ export class NeuGQueryBuilder {
       target: row[6],
       kind: row[0] as EdgeKind,
       metadata: row[1] ? safeJsonParse(row[1], undefined) : undefined,
-      line: row[2] || undefined,
-      column: row[3] || undefined,
-      provenance: row[4] as Edge['provenance'],
+      line: row[2] >= 0 ? row[2] : undefined,
+      column: row[3] >= 0 ? row[3] : undefined,
+      provenance: row[4] ? row[4] as Edge['provenance'] : undefined,
     }));
   }
 
@@ -784,9 +827,9 @@ export class NeuGQueryBuilder {
       target: row[6],
       kind: row[0] as EdgeKind,
       metadata: row[1] ? safeJsonParse(row[1], undefined) : undefined,
-      line: row[2] || undefined,
-      column: row[3] || undefined,
-      provenance: row[4] as Edge['provenance'],
+      line: row[2] >= 0 ? row[2] : undefined,
+      column: row[3] >= 0 ? row[3] : undefined,
+      provenance: row[4] ? row[4] as Edge['provenance'] : undefined,
     }));
   }
 
@@ -808,9 +851,9 @@ export class NeuGQueryBuilder {
       target: row[6],
       kind: row[0] as EdgeKind,
       metadata: row[1] ? safeJsonParse(row[1], undefined) : undefined,
-      line: row[2] || undefined,
-      column: row[3] || undefined,
-      provenance: row[4] as Edge['provenance'],
+      line: row[2] >= 0 ? row[2] : undefined,
+      column: row[3] >= 0 ? row[3] : undefined,
+      provenance: row[4] ? row[4] as Edge['provenance'] : undefined,
     }));
   }
 
@@ -1503,9 +1546,9 @@ export class NeuGQueryBuilder {
             target: row[6],
             kind: row[0] as EdgeKind,
             metadata: row[1] ? safeJsonParse(row[1], undefined) : undefined,
-            line: row[2] || undefined,
-            column: row[3] || undefined,
-            provenance: row[4] as Edge['provenance'],
+            line: row[2] >= 0 ? row[2] : undefined,
+            column: row[3] >= 0 ? row[3] : undefined,
+            provenance: row[4] ? row[4] as Edge['provenance'] : undefined,
             edgeId,
             sourceFilePath: row[7],
             sourceLanguage: row[8] as Language,
@@ -1567,9 +1610,9 @@ export class NeuGQueryBuilder {
       target: row[6],
       kind: row[0] as EdgeKind,
       metadata: row[1] ? safeJsonParse(row[1], undefined) : undefined,
-      line: row[2] || undefined,
-      column: row[3] || undefined,
-      provenance: row[4] as Edge['provenance'],
+      line: row[2] >= 0 ? row[2] : undefined,
+      column: row[3] >= 0 ? row[3] : undefined,
+      provenance: row[4] ? row[4] as Edge['provenance'] : undefined,
       targetName: row[7],
       targetKind: row[8] as NodeKind,
       sourceFilePath: row[9],

@@ -387,6 +387,44 @@ async function main() {
     });
   });
 
+  describe('searchNodes field coverage (P3 parity)', () => {
+    _beforeEachFns = [clearAll, () => {
+      // method whose NAME doesn't contain the class word — only qualified_name does
+      qb.insertNode(mkNode({
+        id: 'meth::osm_run', name: 'run', kind: 'method',
+        qualifiedName: 'OrderStateMachine.run', filePath: '/src/osm.py', language: 'python',
+      }));
+      // docstring with newlines + non-ASCII — the engine's CONTAINS silently
+      // fails on exactly this shape; the JS-side scan must still match
+      qb.insertNode(mkNode({
+        id: 'fn::seeds', name: 'seed_labels', kind: 'function',
+        docstring: '── Dedupe ──\nDeduplicate seeds so route handlers\nlabelled GET contribute once.',
+        filePath: '/src/seeds.py', language: 'python',
+      }));
+      qb.insertNode(mkNode({ id: 'file::hp', name: 'handlers.py', kind: 'file', filePath: 'app/routes/handlers.py' }));
+    }];
+
+    it('matches via qualified_name (SQLite FTS parity)', () => {
+      const names = qb.searchNodes('OrderStateMachine').map((r: any) => r.node.name);
+      expect(names).toContain('run');
+    });
+
+    it('matches via multi-line docstring (engine CONTAINS workaround)', () => {
+      const names = qb.searchNodes('handlers').map((r: any) => r.node.name);
+      expect(names).toContain('seed_labels');
+    });
+
+    it('matches case-insensitively', () => {
+      const names = qb.searchNodes('SEED_labels').map((r: any) => r.node.name);
+      expect(names).toContain('seed_labels');
+    });
+
+    it('matches file nodes via their path', () => {
+      const names = qb.searchNodes('routes').map((r: any) => r.node.name);
+      expect(names).toContain('handlers.py');
+    });
+  });
+
   // ── Clear ────────────────────────────────────────────────
 
   describe('clear', () => {
